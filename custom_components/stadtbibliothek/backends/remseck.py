@@ -52,6 +52,9 @@ class RemseckBackend(LibraryBackend):
         self._renew_defaults: dict[str, str] = {}
         #: Renewal id -> the form field name that row's own control posts it as.
         self._renew_field_by_id: dict[str, str] = {}
+        #: True when the page's renewal form carries a csrf token, i.e. the
+        #: install is Koha 25.11+ and td.renew[data-order] is a real gate.
+        self._renew_gate_active = False
 
     async def login(self, username: str, password: str) -> None:
         # Koha 25.11 validates a CSRF token on every OPAC POST, so the login
@@ -114,6 +117,7 @@ class RemseckBackend(LibraryBackend):
         resp = await self._get(f"{self.base_url}/cgi-bin/koha/opac-user.pl")
 
         soup = BeautifulSoup(resp.text, "lxml")
+        self._renew_gate_active = False
         self._harvest_renew_form(soup)
         self._require_logged_in(soup)
 
@@ -171,6 +175,10 @@ class RemseckBackend(LibraryBackend):
                 defaults[name] = value if isinstance(value, str) else ""
         if not defaults:
             return
+        # td.renew[data-order] is only a renewability verdict on installs that
+        # post a csrf token (Koha 25.11+); on 22.11 the attribute is DataTables
+        # sort text, and gating on it marked rows renewable-looking-blocked.
+        self._renew_gate_active = "csrf_token" in defaults
         self._renew_defaults = defaults
         if "borrowernumber" in defaults:
             self._borrowernumber = defaults["borrowernumber"]
@@ -257,11 +265,12 @@ class RemseckBackend(LibraryBackend):
         no_renewal_before = _parse_no_renewal_before(row)
         renewals_disabled = _is_renewals_disabled(row)
 
-        # td.renew[data-order] is what the server itself would honour: a
-        # positive number means it would renew this row now. The countdown
-        # text survives on rows it renders as blocked by holds/fines, and on
-        # installs that render no gate at all.
-        server_gate = _renew_gate(row)
+        # On the csrf dialect td.renew[data-order] is what the server itself
+        # would honour: a positive number means it would renew this row now.
+        # The countdown text survives on rows it renders as blocked by
+        # holds/fines. On older installs the attribute is sort text, so there
+        # the text heuristic below is the only signal.
+        server_gate = _renew_gate(row) if self._renew_gate_active else None
         window_open = no_renewal_before is None or date.today() >= no_renewal_before
         if server_gate is None:
             can_be_renewed = times_renewed < max_renewals and not renewals_disabled and window_open

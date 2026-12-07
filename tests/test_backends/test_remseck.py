@@ -342,9 +342,11 @@ async def test_renew_loan_success_does_not_require_the_id_to_echo_back(checkouts
 
 @respx.mock
 async def test_the_renew_cell_data_order_gates_renewability() -> None:
-    """Live Koha counts the row down in td.renew[data-order]: 0 means the
-    server would refuse the renewal even though the countdown text still
-    reads as renewable."""
+    """On the csrf (25.11+) dialect live Koha counts the row down in
+    td.renew[data-order]: 0 means the server would refuse the renewal even
+    though the countdown text still reads as renewable. On 22.11 the
+    attribute is DataTables sort text, so the gate is scoped to pages whose
+    renewal form carries a csrf_token."""
 
     def row(data_order: str, checkbox: str) -> str:
         return f"""
@@ -361,6 +363,7 @@ async def test_the_renew_cell_data_order_gates_renewability() -> None:
         <html><body>
         <span class="loggedinusername">Max</span>
         <form id="renewselected" action="/cgi-bin/koha/opac-renew.pl" method="post">
+          <input type="hidden" name="csrf_token" value="tok">
           <input type="hidden" name="borrowernumber" value="99001234">
           <table id="checkoutst"><tbody><tr>{body}</tr></tbody></table>
         </form>
