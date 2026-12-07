@@ -584,11 +584,13 @@ body {
  
  
  
- <input type="hidden" name="koha_login_context" value="opac" />
+ <input type="hidden" name="csrf_token" value="0000000000000000" />
+<input type="hidden" name="koha_login_context" value="opac" />
+<input type="hidden" name="login_op" value="cud-login" />
  <fieldset class="brief">
  <div class="local-login">
- <label for="muserid">Login:</label><input type="text" id="muserid" name="userid" autocomplete="off" />
- <label for="mpassword">Passwort:</label><input type="password" id="mpassword" name="password" autocomplete="off" />
+ <label for="muserid">Login:</label><input type="text" id="muserid" name="login_userid" autocomplete="off" />
+ <label for="mpassword">Passwort:</label><input type="password" id="mpassword" name="login_password" autocomplete="off" />
  <fieldset class="action">
  <input class="btn btn-primary" type="submit" value="Anmelden" />
  </fieldset>
@@ -675,18 +677,20 @@ Bitte machen Sie nach dem ersten Login von der Möglichkeit Gebrauch, <b>Ihr Pas
  
  <form action="/cgi-bin/koha/opac-user.pl" name="auth" id="auth" method="post" autocomplete="off">
  
- <input type="hidden" name="koha_login_context" value="opac" />
+ <input type="hidden" name="csrf_token" value="0000000000000000" />
+<input type="hidden" name="koha_login_context" value="opac" />
+<input type="hidden" name="login_op" value="cud-login" />
 
  <div class="local-login">
  <fieldset class="brief">
  
  <div class="form-group">
  <label for="userid">Login:</label>
- <input class="form-control" type="text"  size="25" id="userid"  name="userid" />
+ <input class="form-control" type="text"  size="25" id="userid"  name="login_userid" />
  </div>
  <div class="form-group">
  <label for="password">Passwort:</label>
- <input class="form-control" type="password"  size="25" id="password"  name="password" />
+ <input class="form-control" type="password"  size="25" id="password"  name="login_password" />
  </div>
  <fieldset class="action">
  <input class="btn btn-primary" type="submit" value="Anmelden" />

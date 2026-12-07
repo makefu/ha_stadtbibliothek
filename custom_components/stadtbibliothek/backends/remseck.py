@@ -48,36 +48,73 @@ class RemseckBackend(LibraryBackend):
     ) -> None:
         super().__init__(client, base_url=base_url)
         self._borrowernumber: str | None = None
+        #: Hidden fields of form#renewselected (csrf_token, borrowernumber, from).
+        self._renew_defaults: dict[str, str] = {}
+        #: Renewal id -> the form field name that row's own control posts it as.
+        self._renew_field_by_id: dict[str, str] = {}
 
     async def login(self, username: str, password: str) -> None:
-        resp = await self._post(
-            f"{self.base_url}/cgi-bin/koha/opac-user.pl",
-            data={
-                "userid": username,
-                "password": password,
-                "koha_login_context": "opac",
-            },
-        )
+        # Koha 25.11 validates a CSRF token on every OPAC POST, so the login
+        # must begin with a GET and replay the fields the served form carries.
+        resp = await self._get(f"{self.base_url}/cgi-bin/koha/opac-user.pl")
+        data = self._login_fields(BeautifulSoup(resp.text, "lxml"), username, password)
+        resp = await self._post(f"{self.base_url}/cgi-bin/koha/opac-user.pl", data=data)
 
         soup = BeautifulSoup(resp.text, "lxml")
-        # If the login form is still present, authentication failed
+        # If the login form is still present, authentication failed. Match by
+        # id, not name: the logged-in page carries a login modal
+        # <form name="auth" id="modalAuth"> that must not read as logged out.
         if soup.find("form", id="auth"):
             raise AuthenticationError("Login failed: invalid credentials")
+        # Harvest the renewal form from this same response so a
+        # login -> renew sequence costs no extra GET.
+        self._harvest_renew_form(soup)
+
+    @staticmethod
+    def _login_fields(soup: BeautifulSoup, username: str, password: str) -> dict[str, str]:
+        """Build the login POST from the page's own auth form.
+
+        Koha renames its login fields between versions (userid/password in
+        22.11, login_userid/login_password plus login_op and csrf_token in
+        25.11), so send every field the form declares and fill the two
+        credential inputs by name pattern instead of hard-coding either dialect.
+        """
+        form = soup.find("form", id="auth")
+        if isinstance(form, Tag):
+            userid_input = form.find("input", attrs={"name": re.compile("userid")})
+            password_input = form.find("input", attrs={"name": re.compile("password"), "type": "password"})
+            if isinstance(userid_input, Tag) and isinstance(password_input, Tag):
+                skip = {userid_input, password_input}
+                data: dict[str, str] = {}
+                for inp in form.find_all("input"):
+                    if not isinstance(inp, Tag) or inp in skip:
+                        continue
+                    if (inp.get("type") or "text").lower() in ("submit", "button", "image", "reset"):
+                        continue
+                    name, value = inp.get("name"), inp.get("value")
+                    if isinstance(name, str):
+                        data[name] = value if isinstance(value, str) else ""
+                data[_attr(userid_input, "name") or "login_userid"] = username
+                data[_attr(password_input, "name") or "login_password"] = password
+                return data
+        # No auth form (already-authenticated GET, or a minimal test server):
+        # post the current dialect; 22.11 has no meta token and accepts it bare.
+        data = {
+            "login_userid": username,
+            "login_password": password,
+            "koha_login_context": "opac",
+            "login_op": "cud-login",
+        }
+        token = _attr(soup.select_one('meta[name="csrf-token"]'), "content")
+        if token:
+            data["csrf_token"] = token
+        return data
 
     async def get_loans(self) -> list[LoanItem]:
         resp = await self._get(f"{self.base_url}/cgi-bin/koha/opac-user.pl")
 
         soup = BeautifulSoup(resp.text, "lxml")
-
-        # Extract borrowernumber from the renewal form for later use
-        renew_form = soup.find("form", id="renewselected")
-        if renew_form and isinstance(renew_form, Tag):
-            bn_input = renew_form.find("input", attrs={"name": "borrowernumber"})
-            if bn_input and isinstance(bn_input, Tag):
-                val = bn_input.get("value")
-                if isinstance(val, str):
-                    self._borrowernumber = val
-
+        self._harvest_renew_form(soup)
         self._require_logged_in(soup)
 
         table = soup.find("table", id="checkoutst")
@@ -85,6 +122,7 @@ class RemseckBackend(LibraryBackend):
             # Account page without a checkout table: nothing is borrowed.
             return []
 
+        self._renew_field_by_id.clear()
         return [self._parse_loan_row(row) for row in table.select("tbody tr")]
 
     async def get_fees(self) -> list[FeeItem]:
@@ -114,27 +152,45 @@ class RemseckBackend(LibraryBackend):
             return
         raise ParseError("Not a logged-in account page; the session may have expired")
 
-    async def renew_loan(self, item_id: str) -> bool:
-        if not self._borrowernumber:
-            # Need to fetch loans first to obtain borrowernumber
-            await self.get_loans()
-        if not self._borrowernumber:
-            return False
+    def _harvest_renew_form(self, soup: BeautifulSoup) -> None:
+        """Remember the hidden fields of form#renewselected.
 
-        resp = await self._post(
-            f"{self.base_url}/cgi-bin/koha/opac-renew.pl",
-            check=False,
-            data={
-                "item": item_id,
-                "borrowernumber": self._borrowernumber,
-                "from": "opac_user",
-            },
-        )
+        Koha 25.11 requires the same csrf_token on opac-renew.pl as the page
+        that rendered the checkboxes; borrowernumber and from ride along so
+        the renewal posts exactly what the form would submit itself.
+        """
+        form = soup.find("form", id="renewselected")
+        if not isinstance(form, Tag):
+            return
+        defaults: dict[str, str] = {}
+        for inp in form.find_all("input"):
+            if not isinstance(inp, Tag) or (inp.get("type") or "").lower() != "hidden":
+                continue
+            name, value = inp.get("name"), inp.get("value")
+            if isinstance(name, str):
+                defaults[name] = value if isinstance(value, str) else ""
+        if not defaults:
+            return
+        self._renew_defaults = defaults
+        if "borrowernumber" in defaults:
+            self._borrowernumber = defaults["borrowernumber"]
+
+    async def renew_loan(self, item_id: str) -> bool:
+        if not self._renew_defaults:
+            await self.get_loans()  # fetch the renewal form: csrf token + borrowernumber
+        # Post back the field name the row's own control uses: 25.11 renews by
+        # issue=<issue_id>, 22.11 by item=<itemnumber>. op=cud-renew is
+        # mandatory on 25.11 and ignored by 22.11.
+        field = self._renew_field_by_id.get(item_id, "issue")
+        data = {**self._renew_defaults, "op": "cud-renew", field: item_id}
+        resp = await self._post(f"{self.base_url}/cgi-bin/koha/opac-renew.pl", check=False, data=data)
         if resp.status_code != 200:
             return False
-        # The server redirects to opac-user.pl with renewed=<item> on success
-        url = str(resp.url)
-        return f"renewed={item_id}" in url
+        # The server redirects to opac-user.pl with renewed=... on success.
+        # 25.11 echoes itemnumbers there while we post issue ids, and exactly
+        # one issue is posted per call, so a non-empty renewed= is the only
+        # reliable success signal.
+        return bool(resp.url.params.get("renewed", "").strip())
 
     async def renew_all(self, days_remaining_threshold: int = 14) -> int:
         loans = await self.get_loans()
@@ -179,10 +235,15 @@ class RemseckBackend(LibraryBackend):
         title = _title_text(title_tag)
 
         author = _cell_text(row, "td.author")
-        item_id = _extract_itemnumber(row) or _extract_biblionumber(title_tag)
+        item_id, renew_field = _extract_renew_target(row)
+        if item_id:
+            self._renew_field_by_id[item_id] = renew_field
+        else:
+            item_id = _extract_biblionumber(title_tag)
         media_type = _cell_text(row, "td.itype")
         call_number = _cell_text(row, "td.call_no")
-        library_branch = _cell_text(row, "td.branch")
+        # 25.11 renamed td.branch to td.branchcode; the fallback keeps old installs working.
+        library_branch = _cell_text(row, "td.branch") or _cell_text(row, "td.branchcode")
 
         due_date = _parse_data_order_date(row, "td.date_due")
         checkout_date = _parse_data_order_date(row, "td.checkout_date")
@@ -196,11 +257,16 @@ class RemseckBackend(LibraryBackend):
         no_renewal_before = _parse_no_renewal_before(row)
         renewals_disabled = _is_renewals_disabled(row)
 
-        can_be_renewed = (
-            times_renewed < max_renewals
-            and not renewals_disabled
-            and (no_renewal_before is None or date.today() >= no_renewal_before)
-        )
+        # td.renew[data-order] is what the server itself would honour: a
+        # positive number means it would renew this row now. The countdown
+        # text survives on rows it renders as blocked by holds/fines, and on
+        # installs that render no gate at all.
+        server_gate = _renew_gate(row)
+        window_open = no_renewal_before is None or date.today() >= no_renewal_before
+        if server_gate is None:
+            can_be_renewed = times_renewed < max_renewals and not renewals_disabled and window_open
+        else:
+            can_be_renewed = server_gate > 0 and window_open
 
         return LoanItem(
             title=title,
@@ -235,27 +301,52 @@ class RemseckBackend(LibraryBackend):
         )
 
 
-def _extract_itemnumber(row: Tag) -> str:
-    """Extract itemnumber from the renew checkbox or link in the renew cell.
+def _extract_renew_target(row: Tag) -> tuple[str, str]:
+    """Extract the id the renew control posts, and the field name it posts it as.
 
-    The Koha OPAC uses itemnumber (not barcode/biblionumber) for renewal.
-    It appears as: <input type="checkbox" name="item" value="678885"/>
-    or: <a href="...opac-renew.pl?...item=678885...">
+    Koha 25.11 renews by issue id: <input name="issue" value="678885"> plus an
+    <a class="submit-form-link" data-issue="678885" data-op="cud-renew">.
+    Koha <= 23.x renews by itemnumber: <input name="item" value="678885"> or
+    <a href="...opac-renew.pl?...item=678885...">.
     """
-    checkbox = row.select_one('td.renew input[name="item"]')
-    if checkbox and isinstance(checkbox, Tag):
-        val = checkbox.get("value")
-        if isinstance(val, str):
-            return val
-    # Fallback: extract from renewal link
+    for selector, field in (
+        ('td.renew input[name="issue"]', "issue"),
+        ('td.renew input[name="item"]', "item"),
+        ("td.renew a.submit-form-link[data-issue]", "issue"),
+    ):
+        control = row.select_one(selector)
+        if isinstance(control, Tag):
+            val = control.get("value") or control.get("data-issue")
+            if isinstance(val, str) and val:
+                return val, field
+    # Legacy fallback: extract from renewal link
     link = row.select_one("td.renew a[href*='opac-renew.pl']")
     if link and isinstance(link, Tag):
         href = link.get("href", "")
         if isinstance(href, str):
             m = re.search(r"item=(\d+)", href)
             if m:
-                return m.group(1)
-    return ""
+                return m.group(1), "item"
+    return "", "issue"
+
+
+def _renew_gate(row: Tag) -> int | None:
+    """The server's own renewability verdict: td.renew[data-order].
+
+    Live Koha puts the number of renewals it would grant right now there --
+    0 for a row blocked by a hold, a fine, or the renewal window, even while
+    the countdown text still reads as renewable.
+    """
+    cell = row.select_one("td.renew")
+    if not isinstance(cell, Tag):
+        return None
+    value = cell.get("data-order")
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            return None
+    return None
 
 
 def _extract_biblionumber(title_tag: Tag | None) -> str:

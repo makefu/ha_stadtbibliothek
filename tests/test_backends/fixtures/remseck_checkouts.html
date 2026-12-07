@@ -1,5 +1,9 @@
 <!DOCTYPE html>
 <!-- TEMPLATE FILE: opac-user.tt -->
+<!-- Constructed; models the Koha 25.11 markup the live OPAC serves today
+     (CSRF-protected forms, name="issue" checkboxes, td.branchcode,
+     td.checkout_date). The 22.11 dialect lives in
+     remseck_checkouts_legacy.html. -->
 <html lang="de-DE" class="no-js">
 <head>
 <title>Ihr Benutzerkonto &rsaquo; Mediathek Remseck - Katalog</title>
@@ -27,6 +31,7 @@
 
         <form id="renewselected" action="/cgi-bin/koha/opac-renew.pl" method="post">
         <legend class="sr-only">Markierte verlängern</legend>
+        <input type="hidden" name="csrf_token" value="0000000000000000" />
         <input type="hidden" name="borrowernumber" value="99001234">
         <input type="hidden" name="from" value="opac_user" />
           <table id="checkoutst" class="table table-bordered table-striped">
@@ -38,6 +43,7 @@
                 <th>Verfasser</th>
                 <th>Medientyp</th>
                 <th class="psort duedatecol">Fällig</th>
+                <th>Ausgeliehen</th>
                 <th>Bibliothek</th>
                 <th>Signatur</th>
                 <th class="renewcol">Verlängern</th>
@@ -61,16 +67,19 @@
                 <td class="date_due" data-order="2026-04-15 23:59:00">
                   <span class="tdlabel">Fälligkeitsdatum:</span>15.04.2026
                 </td>
-                <td class="branch">
+                <td class="checkout_date" data-order="2026-03-18 23:59:00">
+                  <span class="tdlabel">Ausgeliehen:</span>18.03.2026
+                </td>
+                <td class="branchcode">
                   <span class="tdlabel">Bibliothek:</span>Mediathek im KUBUS
                 </td>
                 <td class="call_no">
                   <span class="tdlabel">Signatur:</span>End
                 </td>
-                <td class="renew" data-order="1">
-                  <input type="checkbox" name="item" value="500001"/> <a href="/cgi-bin/koha/opac-renew.pl?from=opac_user&amp;item=500001&amp;borrowernumber=99001234">Verlängern</a>
+                <td class="renew" data-order="2">
+                  <input type="checkbox" name="issue" value="500001"/> <a class="submit-form-link" href="#" data-method="post" data-action="/cgi-bin/koha/opac-renew.pl" data-issue="500001" data-op="cud-renew">Verlängern</a>
                   <span class="renewals">( 2 von 3 Verlängerungen verbleiben  )</span>
-                  <span class="usr-msg no-renewal-before">Keine Verlängerung vor 08.04.2026 00:00</span>
+                  <span class="usr-msg no-renewal-before">Verlängerung nach 08.04.2026 00:00 möglich</span>
                 </td>
                 <td class="fines"></td>
               </tr>
@@ -90,13 +99,16 @@
                 <td class="date_due" data-order="2026-03-01 23:59:00">
                   <span class="tdlabel">Fälligkeitsdatum:</span>01.03.2026
                 </td>
-                <td class="branch">
+                <td class="checkout_date" data-order="2026-02-01 23:59:00">
+                  <span class="tdlabel">Ausgeliehen:</span>01.02.2026
+                </td>
+                <td class="branchcode">
                   <span class="tdlabel">Bibliothek:</span>Mediathek im KUBUS
                 </td>
                 <td class="call_no">
                   <span class="tdlabel">Signatur:</span>End
                 </td>
-                <td class="renew" data-order="3">
+                <td class="renew" data-order="0">
                   <span class="renewals">( 0 von 3 Verlängerungen verbleiben  )</span>
                   <span class="renewals-disabled">Keine Verlängerung möglich</span>
                 </td>
@@ -118,7 +130,7 @@
                 <td class="date_due" data-order="2026-04-20 23:59:00">
                   <span class="tdlabel">Fälligkeitsdatum:</span>20.04.2026
                 </td>
-                <td class="branch">
+                <td class="branchcode">
                   <span class="tdlabel">Bibliothek:</span>Mediathek im KUBUS
                 </td>
                 <td class="call_no">
@@ -126,7 +138,7 @@
                 </td>
                 <td class="renew" data-order="0">
                   <span class="renewals">( 2 von 2 Verlängerungen verbleiben  )</span>
-                  <span class="usr-msg no-renewal-before">Keine Verlängerung vor 13.04.2026 00:00</span>
+                  <span class="usr-msg no-renewal-before">Verlängerung nach 13.04.2026 00:00 möglich</span>
                 </td>
                 <td class="fines"></td>
               </tr>
@@ -146,15 +158,16 @@
                 <td class="date_due" data-order="2026-05-01 23:59:00">
                   <span class="tdlabel">Fälligkeitsdatum:</span>01.05.2026
                 </td>
-                <td class="branch">
+                <td class="branchcode">
                   <span class="tdlabel">Bibliothek:</span>Mediathek im KUBUS
                 </td>
                 <td class="call_no">
                   <span class="tdlabel">Signatur:</span>Pre
                 </td>
-                <td class="renew" data-order="0">
+                <!-- No data-order: exercises the text heuristic fallback. -->
+                <td class="renew">
                   <span class="renewals">( 3 von 3 Verlängerungen verbleiben  )</span>
-                  <span class="usr-msg no-renewal-before">Keine Verlängerung vor 24.04.2026 00:00</span>
+                  <span class="usr-msg no-renewal-before">Verlängerung nach 24.04.2026 00:00 möglich</span>
                 </td>
                 <td class="fines"></td>
               </tr>

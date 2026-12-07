@@ -3,6 +3,8 @@
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from urllib.parse import unquote_plus
+
 
 import httpx
 import pytest
@@ -46,13 +48,23 @@ def no_fees_html() -> str:
 
 
 @respx.mock
-async def test_login_success(checkouts_html: str) -> None:
-    """Successful login returns the account page (no login form)."""
-    respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
+async def test_login_success(checkouts_html: str, login_html: str) -> None:
+    """Koha 25.11: login() GETs the login page, replays form#auth's fields
+    (csrf_token, login_op) with the credentials filled in, and the POST
+    answers with the account page."""
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
+    post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(
+        return_value=httpx.Response(200, html=checkouts_html)
+    )
     backend = RemseckBackend()
     try:
         await backend.login("12345", "01.01.1990")
-        # No exception means success
+        body = unquote_plus(post.calls.last.request.content.decode())
+        assert "login_userid=12345" in body
+        assert "login_password=01.01.1990" in body
+        assert "csrf_token=0000000000000000" in body
+        assert "login_op=cud-login" in body
+        assert "koha_login_context=opac" in body
     finally:
         await backend.close()
 
@@ -60,11 +72,64 @@ async def test_login_success(checkouts_html: str) -> None:
 @respx.mock
 async def test_login_failure(login_html: str) -> None:
     """Failed login returns the login page again -> AuthenticationError."""
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
     respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
     backend = RemseckBackend()
     try:
         with pytest.raises(AuthenticationError):
             await backend.login("wrong", "wrong")
+    finally:
+        await backend.close()
+
+
+@respx.mock
+async def test_login_sends_the_csrf_token_from_the_login_form() -> None:
+    """Koha 25.11 rejects an OPAC POST without the csrf_token its form carries
+    with a 403; the token must be harvested from the preceding GET."""
+    auth_form = """
+    <html><body>
+    <form action="/cgi-bin/koha/opac-user.pl" name="auth" id="auth" method="post">
+      <input type="hidden" name="csrf_token" value="tok-abc" />
+      <input type="hidden" name="login_op" value="cud-login" />
+      <input type="text" name="login_userid" />
+      <input type="password" name="login_password" />
+    </form>
+    </body></html>
+    """
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=auth_form))
+    post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(
+        return_value=httpx.Response(200, html="<html><body>account</body></html>")
+    )
+    backend = RemseckBackend()
+    try:
+        await backend.login("12345", "pw")
+        body = post.calls.last.request.content.decode()
+        assert "csrf_token=tok-abc" in body
+    finally:
+        await backend.close()
+
+
+@respx.mock
+async def test_login_without_an_auth_form_falls_back_to_the_meta_token() -> None:
+    """A GET that shows no auth form (already-authenticated session, or a
+    minimal test server) still must POST the current field names; if the page
+    carries the csrf token in a meta tag, use that."""
+    page = """
+    <html><head><meta name="csrf-token" content="meta-tok" /></head>
+    <body>account</body></html>
+    """
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=page))
+    post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(
+        return_value=httpx.Response(200, html="<html><body>account</body></html>")
+    )
+    backend = RemseckBackend()
+    try:
+        await backend.login("12345", "pw")
+        body = unquote_plus(post.calls.last.request.content.decode())
+        assert "csrf_token=meta-tok" in body
+        assert "login_userid=12345" in body
+        assert "login_password=pw" in body
+        assert "login_op=cud-login" in body
     finally:
         await backend.close()
 
@@ -89,7 +154,7 @@ async def test_get_loans(checkouts_html: str) -> None:
     assert loan.author == "Ende, Michael"
     assert loan.item_id == "500001"
     assert loan.due_date == date(2026, 4, 15)
-    assert loan.checkout_date is None
+    assert loan.checkout_date == date(2026, 3, 18)  # td.checkout_date is on the page in 25.11
     assert loan.media_type == "Buch"
     assert loan.library_branch == "Mediathek im KUBUS"
     assert loan.call_number == "End"
@@ -102,7 +167,7 @@ async def test_get_loans(checkouts_html: str) -> None:
     overdue = loans[1]
     assert overdue.title == "Momo"
     assert overdue.item_id == "12346"  # no renew checkbox -> falls back to biblionumber
-    assert overdue.due_date == date(2026, 3, 1)
+    assert overdue.checkout_date == date(2026, 2, 1)
     assert overdue.times_renewed == 3
     assert overdue.max_renewals == 3
     assert overdue.renewals_left == 0
@@ -117,6 +182,7 @@ async def test_get_loans(checkouts_html: str) -> None:
     assert loans[2].max_renewals == 2
     assert loans[2].renewals_left == 2
     assert loans[2].can_be_renewed is False
+    assert loans[2].checkout_date is None  # row without a checkout_date cell
 
     # Fourth item: Krabat
     # no-renewal-before 24.04 is AFTER test date -> cannot renew yet
@@ -125,7 +191,7 @@ async def test_get_loans(checkouts_html: str) -> None:
     assert loans[3].due_date == date(2026, 5, 1)
     assert loans[3].times_renewed == 0
     assert loans[3].max_renewals == 3
-    assert loans[3].can_be_renewed is False
+    assert loans[3].can_be_renewed is False  # no data-order gate -> text heuristic still blocks it
 
 
 @respx.mock
@@ -193,12 +259,15 @@ async def test_renew_loan_extracts_borrowernumber(checkouts_html: str) -> None:
 
 @respx.mock
 async def test_renew_loan_success(checkouts_html: str) -> None:
-    """Renewal POSTs item + borrowernumber; success when redirect URL contains renewed=<item>."""
+    """Koha 25.11: renewal POSTs the renewselected form's hidden fields
+    (csrf_token, borrowernumber, from) plus op=cud-renew and issue=<id>;
+    success when the redirect lands on opac-user.pl with a non-empty
+    renewed=."""
     respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
     # The real server does: POST -> 302 to opac-user.pl?renewed=500001 -> 200
     # With follow_redirects=True, resp.url is the final URL after redirect.
     # Mock the redirect chain: POST returns 302, GET returns 200.
-    respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
+    renew_post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
         return_value=httpx.Response(
             302,
             headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=500001&renew_error="},
@@ -215,26 +284,27 @@ async def test_renew_loan_success(checkouts_html: str) -> None:
         assert ok is True
 
         # Verify the POST was made with correct parameters
-        renew_call = respx.calls[1]  # calls[0] is get_loans GET
-        body = renew_call.request.content.decode()
-        assert "item=500001" in body
+        body = unquote_plus(renew_post.calls.last.request.content.decode())
+        assert "issue=500001" in body
+        assert "op=cud-renew" in body
         assert "borrowernumber=99001234" in body
         assert "from=opac_user" in body
+        assert "csrf_token=" in body
     finally:
         await backend.close()
 
 
 @respx.mock
 async def test_renew_loan_failure(checkouts_html: str) -> None:
-    """Renewal fails when the server redirect does not contain the item in renewed=."""
+    """Renewal fails when the server redirect carries an empty renewed=."""
     respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
     respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
         return_value=httpx.Response(
             302,
-            headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=&renew_error="},
+            headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=&renew_error=ToOverdue"},
         )
     )
-    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=&renew_error=").mock(
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=&renew_error=ToOverdue").mock(
         return_value=httpx.Response(200, html=checkouts_html)
     )
 
@@ -243,6 +313,132 @@ async def test_renew_loan_failure(checkouts_html: str) -> None:
         await backend.get_loans()
         ok = await backend.renew_loan("500001")
         assert ok is False
+    finally:
+        await backend.close()
+
+
+@respx.mock
+async def test_renew_loan_success_does_not_require_the_id_to_echo_back(checkouts_html: str) -> None:
+    """25.11 echoes itemnumbers in renewed=, not the issue ids we posted, so a
+    match against the posted id must not be required for success."""
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
+    respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=777888&renew_error="},
+        )
+    )
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=777888&renew_error=").mock(
+        return_value=httpx.Response(200, html=checkouts_html)
+    )
+
+    backend = RemseckBackend()
+    try:
+        await backend.get_loans()
+        assert await backend.renew_loan("500001") is True
+    finally:
+        await backend.close()
+
+
+@respx.mock
+async def test_the_renew_cell_data_order_gates_renewability() -> None:
+    """Live Koha counts the row down in td.renew[data-order]: 0 means the
+    server would refuse the renewal even though the countdown text still
+    reads as renewable."""
+
+    def row(data_order: str, checkbox: str) -> str:
+        return f"""
+        <td class="title"><a class="title" href="/cgi-bin/koha/opac-detail.pl?biblionumber=999">T</a></td>
+        <td class="date_due" data-order="2026-04-20 23:59:00">20.04.2026</td>
+        <td class="renew" data-order="{data_order}">
+          {checkbox}
+          <span class="renewals">( 3 von 3 Verlängerungen verbleiben  )</span>
+        </td>
+        """
+
+    def page(body: str) -> str:
+        return f"""
+        <html><body>
+        <span class="loggedinusername">Max</span>
+        <form id="renewselected" action="/cgi-bin/koha/opac-renew.pl" method="post">
+          <input type="hidden" name="borrowernumber" value="99001234">
+          <table id="checkoutst"><tbody><tr>{body}</tr></tbody></table>
+        </form>
+        </body></html>
+        """
+
+    blocked = page(row("0", ""))
+    allowed = page(row("3", '<input type="checkbox" name="issue" value="500001"/>'))
+
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=blocked))
+    backend = RemseckBackend()
+    try:
+        loans = await backend.get_loans()
+    finally:
+        await backend.close()
+    assert loans[0].can_be_renewed is False
+
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=allowed))
+    backend = RemseckBackend()
+    try:
+        loans = await backend.get_loans()
+    finally:
+        await backend.close()
+    assert loans[0].can_be_renewed is True
+    assert loans[0].item_id == "500001"
+
+
+@respx.mock
+async def test_branch_is_read_from_the_renamed_branchcode_cell(checkouts_html: str) -> None:
+    """25.11 renamed td.branch to td.branchcode; the parser must follow."""
+    assert 'class="branchcode"' in checkouts_html
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
+    backend = RemseckBackend()
+    try:
+        loans = await backend.get_loans()
+    finally:
+        await backend.close()
+    assert all(loan.library_branch == "Mediathek im KUBUS" for loan in loans)
+
+
+@respx.mock
+async def test_checkout_date_is_parsed_when_present(checkouts_html: str) -> None:
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
+    backend = RemseckBackend()
+    try:
+        loans = await backend.get_loans()
+    finally:
+        await backend.close()
+    assert loans[0].checkout_date == date(2026, 3, 18)
+    assert loans[2].checkout_date is None
+
+
+@respx.mock
+async def test_the_legacy_item_dialect_still_renews() -> None:
+    """Older Koha (<= 23.x) posts item=<itemnumber> and has no csrf token;
+    renewals there echo the posted itemnumber in renewed=."""
+    legacy = _read_fixture("remseck_checkouts_legacy.html")
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=legacy))
+    renew_post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
+        return_value=httpx.Response(
+            302,
+            headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=500001&renew_error="},
+        )
+    )
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=500001&renew_error=").mock(
+        return_value=httpx.Response(200, html=legacy)
+    )
+
+    backend = RemseckBackend()
+    try:
+        loans = await backend.get_loans()
+        assert loans[0].item_id == "500001"
+        assert loans[0].library_branch == "Mediathek im KUBUS"  # td.branch fallback
+        assert await backend.renew_loan("500001") is True
+        body = unquote_plus(renew_post.calls.last.request.content.decode())
+        assert "item=500001" in body
+        assert "op=cud-renew" in body  # ignored by old Koha, harmless
+        assert "borrowernumber=99001234" in body
     finally:
         await backend.close()
 
