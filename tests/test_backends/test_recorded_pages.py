@@ -32,7 +32,7 @@ STUTTGART_URL = "https://stadtbibliothek-stuttgart.de"
 
 #: The day the pages in fixtures/recorded/ were captured. Renewal eligibility
 #: is a comparison against today, so it only means anything frozen here.
-RECORDED_ON = "2026-10-05"
+RECORDED_ON = "2026-12-07"
 
 
 def _recorded(name: str) -> str:
@@ -150,53 +150,54 @@ async def test_the_borrowernumber_comes_off_the_renewal_form(checkouts: str) -> 
 
 @freeze_time(RECORDED_ON)
 async def test_a_future_no_renewal_before_blocks_renewal(checkouts: str) -> None:
-    """Three of the recorded loans sit inside their "Keine Verlängerung vor"
-    window. Reporting them renewable would have the coordinator POST renewals
-    the server is certain to reject -- while the rows outside the window must
-    stay renewable, or the block silently becomes a blanket."""
+    """Every recorded loan sits inside its "Verlängerung nach ... möglich"
+    window (and every renew cell is gated data-order=0), so every row must be
+    reported blocked -- one block per span, or the gate silently becomes a
+    blanket. The mirror case (the block must not over-fire while renewable
+    rows exist) is asserted on the constructed fixture, where such rows are."""
     loans = await _remseck_loans(checkouts)
     assert "no-renewal-before" in checkouts
-    assert any(not loan.can_be_renewed for loan in loans)
-    assert any(loan.can_be_renewed for loan in loans), "nothing is renewable at all; the block over-fires"
+    assert not any(loan.can_be_renewed for loan in loans)
     assert sum(not loan.can_be_renewed for loan in loans) == checkouts.count("no-renewal-before")
 
 
 async def test_remaining_renewals_are_read_as_renewals_already_used(checkouts: str) -> None:
     """Koha counts down -- "( 2 von 3 Verlängerungen verbleiben )" means two
-    used, not none. Reading it forwards inverted every count."""
+    used, not none. Reading it forwards inverted every count. This recording
+    only holds full and empty counts; the varied (2,1)/(1,2) cases are
+    asserted on the constructed fixture (test_get_loans)."""
     loans = await _remseck_loans(checkouts)
     assert "Verlängerungen verbleiben" in checkouts
     assert all(loan.max_renewals == 3 for loan in loans)
-    assert any(loan.times_renewed == 2 and loan.renewals_left == 1 for loan in loans)
-    assert any(loan.times_renewed == 1 and loan.renewals_left == 2 for loan in loans)
+    assert any(loan.times_renewed == 0 and loan.renewals_left == 3 for loan in loans)
+    assert any(loan.times_renewed == 3 and loan.renewals_left == 0 for loan in loans)
 
 
 async def test_a_subtitle_is_separated_from_the_title(checkouts: str) -> None:
     """Koha puts title and subtitle in sibling spans with nothing between
-    them, so the link's plain text runs the two together: this account had
-    "So geht Technik!" and "Warum Toaster toasten" arriving as one word, and
-    fifteen of twenty-seven titles were mangled the same way. A metadata
+    them, so the link's plain text runs the two together: an earlier capture
+    arrived as "So geht Technik!Warum Toaster toasten", and a metadata
     lookup on a title like that matches nothing."""
     assert 'class="subtitle"' in checkouts
     loans = await _remseck_loans(checkouts)
     titles = {loan.title for loan in loans}
 
-    assert "So geht Technik! : Warum Toaster toasten, Flugzeuge fliegen und Wasser aus dem Hahn kommt" in titles
-    assert "tiptoi Puzzle für kleine Entdecker: Zoo : Kinderpuzzle ab 3 Jahren, für 1 Spieler" in titles
-    assert not any("!Warum" in title or "ZooKinder" in title for title in titles)
+    assert "Das Eichhörnchen: Wie Eichhörnchen zur Welt kommen und groß werden : LESEMAUS" in titles
+    assert not any(re.search(r"[a-zäöü][A-ZÄÖÜ]", t) and " : " not in t and ":" not in t for t in titles)
 
     with_subtitle = [title for title in titles if " : " in title]
     assert len(with_subtitle) == checkouts.count('class="subtitle"')
 
 
 async def test_covers_are_taken_from_the_jacket_cell_and_absent_when_there_is_none(checkouts: str) -> None:
-    """Three of the recorded records have an empty jacket cell. Reporting a
-    placeholder for those would give every unknown title the same image."""
+    """Some of the recorded records have an empty jacket cell. Reporting a
+    placeholder for those would give every unknown title the same image.
+    Koha also embeds one base64 jacket straight from the server."""
     loans = await _remseck_loans(checkouts)
     with_cover = [loan for loan in loans if loan.cover_url]
     without = [loan for loan in loans if not loan.cover_url]
     assert with_cover and without
-    assert all(loan.cover_url.startswith("https://") for loan in with_cover)
+    assert all(loan.cover_url.startswith(("https://", "data:image")) for loan in with_cover)
     assert not any(RemseckBackend.NO_COVER_MARKER in loan.cover_url for loan in with_cover)
 
 
@@ -205,30 +206,52 @@ async def test_every_row_links_its_catalogue_record(checkouts: str) -> None:
     assert all(loan.detail_url.startswith(f"{REMSECK_URL}/cgi-bin/koha/opac-detail.pl") for loan in loans)
 
 
-async def test_renewable_rows_carry_their_itemnumber_as_item_id(checkouts: str) -> None:
+async def test_renewable_rows_carry_their_renewal_id_as_item_id(checkouts: str) -> None:
     """Koha renders the renew checkbox only for a loan it would accept a
-    renewal for, and its value is the itemnumber -- not the biblionumber --
-    which is the only number opac-renew.pl takes. A row without the control
-    falls back to the biblionumber, which renew_loan() cannot use."""
-    assert 'name="item"' in checkouts
+    renewal for. Today every loan is blocked, so the page holds no checkbox
+    at all -- then every row must fall back to the biblionumber, which
+    renew_loan() cannot use, and the test says so by requiring the fallback
+    to be the only outcome. If the server starts offering renewals again, the
+    controls must speak the current dialect (issue ids, cud-renew)."""
     loans = await _remseck_loans(checkouts)
-    renewable = [loan for loan in loans if loan.can_be_renewed]
-    assert renewable, "the recording no longer exercises a renewable row"
-    for loan in renewable:
-        assert loan.item_id.isdigit()
-        assert f'value="{loan.item_id}"' in checkouts
+    has_controls = 'name="issue"' in checkouts or 'name="item"' in checkouts
+    if has_controls:
+        assert 'data-op="cud-renew"' in checkouts or 'name="issue"' in checkouts
+        renewable = [loan for loan in loans if loan.can_be_renewed]
+        assert renewable, "the page offers renewal controls yet blocks every row"
+        for loan in renewable:
+            assert loan.item_id.isdigit()
+            assert f'value="{loan.item_id}"' in checkouts
     for loan in loans:
         if not loan.can_be_renewed:
             assert f"biblionumber={loan.item_id}" in loan.detail_url
 
 
-async def test_this_koha_renders_no_checkout_date_column(checkouts: str) -> None:
-    """The lending date is simply not on the page, so checkout_date is None
-    for every loan. A consumer deriving a lending history has to reconstruct
-    it from successive polls rather than trust this field."""
-    assert 'class="checkout_date"' not in checkouts
+async def test_the_constructed_checkouts_page_uses_the_current_dialect() -> None:
+    """The live account currently blocks every renewal, so the positive 25.11
+    dialect assertions -- name="issue" checkboxes and the cud-renew link --
+    live on the constructed fixture, where they can never silently vanish."""
+    constructed = (RECORDED.parent / "remseck_checkouts.html").read_text(encoding="utf-8")
+    assert 'name="issue"' in constructed
+    assert 'data-op="cud-renew"' in constructed
+    assert 'name="csrf_token"' in constructed
+
+
+async def test_koha_now_renders_a_checkout_date_column(checkouts: str) -> None:
+    """25.11 added the lending date column (22.11 lacked it entirely), so
+    checkout_date is a real date for every loan here."""
+    assert 'class="checkout_date"' in checkouts
     loans = await _remseck_loans(checkouts)
-    assert all(loan.checkout_date is None for loan in loans)
+    assert all(isinstance(loan.checkout_date, date) for loan in loans)
+
+
+async def test_the_recorded_page_reads_the_branch_and_dates(checkouts: str) -> None:
+    """25.11 renamed td.branch to td.branchcode; a parser still reading the
+    old cell would report every loan without a branch."""
+    assert 'class="branchcode"' in checkouts
+    loans = await _remseck_loans(checkouts)
+    assert all(loan.library_branch for loan in loans)
+    assert all(isinstance(loan.due_date, date) for loan in loans)
 
 
 async def test_due_dates_come_from_the_sortable_data_order_attribute(checkouts: str) -> None:
@@ -249,11 +272,11 @@ async def test_a_detail_page_yields_its_isbn() -> None:
             enriched = await backend.fetch_details(loan)
         finally:
             await backend.close()
-    assert enriched.isbn == "9783836958424"
+    assert enriched.isbn == "9783751200400"
 
 
 async def test_a_product_ean_is_not_reported_as_an_isbn() -> None:
-    """The recorded tiptoi puzzle carries EAN 4005556001385 and no ISBN. Only
+    """The recorded puzzle game carries EAN 4260512188580 and no ISBN. Only
     the Bookland prefixes 978 and 979 are ISBN-13s; a toy's GTIN in that field
     would otherwise be looked up as a book and match something unrelated."""
     ean_page = _recorded("remseck_detail_ean.html")

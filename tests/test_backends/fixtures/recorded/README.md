@@ -13,15 +13,26 @@ recordings are the counterweight: whatever the real servers send, they say so.
 
 ## Provenance
 
-Captured 2026-10-05 from the accounts in `.secrets.yml`. The previous set
-came from 2026-08-31/2026-09-28 and described an older aDIS: the live site
-since moved the session from `jsessionid=` into the URL path
-(`/aDISWeb/_<sid>/app`) and renamed the form submit fields, which broke the
-backend against a fixture set that had stopped matching the server.
+Captured 2026-12-07 from the accounts in `.secrets.yml`. The Remseck
+installation has moved from Koha **22.11** (the previous set, 2026-10-05) to
+Koha **25.11** (asset suffix `_25.1111000`), which changed the dialect the
+backend has to speak:
+
+- the login `POST` is CSRF-protected: it must replay `form#auth`'s
+  `csrf_token`, `login_op=cud-login`, `login_userid`, `login_password`
+  (an old-field POST is answered with a 403 errorpage);
+- renewal posts `issue=<issue_id>` + `op=cud-renew`, no longer
+  `item=<itemnumber>`;
+- the checkout row cells were renamed: `td.branch` → `td.branchcode`, and
+  `td.checkout_date` (with `data-order`) now exists; `td.renew` carries a
+  `data-order` gate holding the number of renewals the server would grant now.
+
+The previous 22.11 shape is kept as a *constructed* fixture,
+`../remseck_checkouts_legacy.html`, so the fallback parsers stay asserted.
 
 | File | Request | Notes |
 | --- | --- | --- |
-| `remseck_checkouts.html` | `GET /cgi-bin/koha/opac-user.pl` | Koha 22.11, 5 loans, two of them renewable (`input[name="item"]`). Also the body the login `POST` returns. |
+| `remseck_checkouts.html` | `GET /cgi-bin/koha/opac-user.pl` | Koha 25.11, 20 loans, none currently renewable (every `td.renew` is gated `data-order="0"`, every row inside its `no-renewal-before` window), `td.branchcode` + `td.checkout_date`. Also the body the login `POST` returns. |
 | `remseck_account.html` | `GET /cgi-bin/koha/opac-account.pl` | `#finestable` present with an empty `tbody`: no fees owed. |
 | `remseck_logged_out.html` | same URL, no session | `form#auth`, none of the masthead markers. |
 | `remseck_detail.html` | `GET /cgi-bin/koha/opac-detail.pl?biblionumber=…` | Carries `span[property="isbn"]`. |
@@ -33,10 +44,12 @@ backend against a fixture set that had stopped matching the server.
 | `stuttgart_search_00..04.html` | `POST` of the start-page search form, one query per loan title of the *constructed* `../stuttgart_ausleihen.html`, `SRCHAW=Katalog` | The cover route: result rows (`li.rList_li`) with lazily-loaded `api.vlb.de` jackets in `data-src` (`img-delayed` rows have no `src` at all). `00`/`04` answer with rows that match no title; `00` even landed on the home page. |
 | `stuttgart_search_05.html` | same, query "Der Koboldmaki und der große Sturm" | A query the OPAC answers with a single-hit Vollanzeige (`div.show-full-basics`, no result rows): the cover sits in the detail block, and `p.info` echoes the query. |
 
-No renewal response is recorded: renewing is a real change to a real account.
-The renewal fixtures one directory up stay constructed, and the constructed
-Stuttgart listing mirrors the live one's checkbox naming so a rename still
-fails loudly here first.
+No renewal *response* is recorded: renewing is a real change to a real
+account. The renewal fixtures one directory up stay constructed -- including
+the 25.11 `renewed=<itemnumbers>` redirect shape (derived from the Koha
+25.11.x `opac/opac-renew.pl` source and live observation) -- and the
+constructed Stuttgart listing mirrors the live one's checkbox naming so a
+rename still fails loudly here first.
 
 The search fixtures are keyed to the constructed fixture's titles, not to
 whatever was out on the live account, because `test_stuttgart.py` routes its
