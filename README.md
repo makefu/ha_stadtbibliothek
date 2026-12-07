@@ -16,6 +16,20 @@ Custom component for Stuttgart and Remseck public library accounts.
 - Standalone CLI tools (`stadtbibliothek-remseck`, `stadtbibliothek-stuttgart`)
 - Supports Stuttgart (aDIS/BMS) and Remseck (Koha/LMSCloud)
 
+> [!WARNING]
+> **Stuttgart may block you.** The Stuttgart (aDIS/BMS) server guards against automation
+> with administrative rules. Hitting it too often — repeated `stadtbibliothek.force_update`
+> calls, renewal loops in automations, or running the CLI tools back to back — gets your
+> IP rejected with:
+>
+> ```
+> 403 Forbidden
+> Request forbidden by administrative rules.
+> ```
+>
+> The sensors poll every 30 minutes (`DEFAULT_SCAN_INTERVAL` in `const.py`), which has been
+> fine in practice. Keep additional automation on top of that conservative.
+
 ## Installation
 
 ### HACS (recommended)
