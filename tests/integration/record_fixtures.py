@@ -4,7 +4,7 @@ Walks both live OPACs with real credentials, writes every response body out
 verbatim, then strips the account holder from it. Read-only against the
 libraries: it logs in, reads, and never renews or changes anything.
 
-    nix run .#record-fixtures -- /path/to/.secrets.yml
+    nix run .#record-fixtures -- /path/to/.secrets.yml [--only remseck|stuttgart]
 
 Refuses to write if the anonymiser can still find identifying data in a page,
 because a fixture is only useful if it can be committed.
@@ -49,6 +49,8 @@ _ABHOLCODE = re.compile(r"(Abholcode:\s*)\S+")
 #: Some aDIS pages table the code instead of spelling it inline.
 _ABHOLCODE_CELL = re.compile(r"(Abholcode\s*</(?:th|dt)>\s*<(?:td|dd)[^>]*>\s*)([^<\s]+)")
 _CSRF = re.compile(r'(name="csrf_token"[^>]*value=")[^"]*(")')
+#: Koha 25.11 also publishes the token as a meta tag for its JS.
+_CSRF_META = re.compile(r'(<meta name="csrf-token" content=")[^"]*(")')
 
 
 class Anonymiser:
@@ -90,6 +92,7 @@ class Anonymiser:
         text = _ABHOLCODE.sub(rf"\g<1>{FAKE_ABHOLCODE}", text)
         text = _ABHOLCODE_CELL.sub(rf"\g<1>{FAKE_ABHOLCODE}", text)
         text = _CSRF.sub(r"\g<1>0000000000000000\g<2>", text)
+        text = _CSRF_META.sub(r"\g<1>0000000000000000\g<2>", text)
         return text
 
     def leaks(self, text: str) -> list[str]:
@@ -304,16 +307,28 @@ async def record_stuttgart(recorder: Recorder, username: str, password: str) -> 
 
 
 async def main() -> int:
-    if len(sys.argv) < 2:
+    args = sys.argv[1:]
+    only = None
+    if "--only" in args:
+        i = args.index("--only")
+        only = args[i + 1]
+        del args[i : i + 2]
+    if not args:
         print(__doc__)
         return 2
-    secrets = yaml.safe_load(Path(sys.argv[1]).read_text())
+    secrets = yaml.safe_load(Path(args[0]).read_text())
 
     recorder = Recorder()
-    names, borrowernumber = await record_remseck(
-        recorder, str(secrets["remseck_username"]), str(secrets["remseck_password"])
-    )
-    names |= await record_stuttgart(recorder, str(secrets["stuttgart_username"]), str(secrets["stuttgart_password"]))
+    names: set[str] = set()
+    borrowernumber: str | None = None
+    if only in (None, "remseck"):
+        names, borrowernumber = await record_remseck(
+            recorder, str(secrets["remseck_username"]), str(secrets["remseck_password"])
+        )
+    if only in (None, "stuttgart"):
+        names |= await record_stuttgart(
+            recorder, str(secrets["stuttgart_username"]), str(secrets["stuttgart_password"])
+        )
 
     print(f"Anonymising {len(names)} name token(s) as {FAKE_FORENAME} {FAKE_SURNAME}")
     return recorder.write(Anonymiser(names, borrowernumber))
