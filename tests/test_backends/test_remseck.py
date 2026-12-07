@@ -446,6 +446,39 @@ async def test_the_legacy_item_dialect_still_renews() -> None:
         await backend.close()
 
 
+@respx.mock
+async def test_login_then_renew_uses_the_forms_own_dialect_for_unknown_ids() -> None:
+    """The renewal services renew straight after login, without a get_loans()
+    that would have seen the rows. renew_loan must then post the field name
+    the renewal form itself uses, not a hard-coded one: a 22.11 server gets
+    item=, a 25.11 server gets issue=."""
+    for fixture, expected in (
+        ("remseck_checkouts_legacy.html", "item=500001"),
+        ("remseck_checkouts.html", "issue=500001"),
+    ):
+        html = _read_fixture(fixture)
+        respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=html))
+        respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=html))
+        renew_post = respx.post(f"{BASE_URL}/cgi-bin/koha/opac-renew.pl").mock(
+            return_value=httpx.Response(
+                302,
+                headers={"location": f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=500001&renew_error="},
+            )
+        )
+        respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl?renewed=500001&renew_error=").mock(
+            return_value=httpx.Response(200, html=html)
+        )
+
+        backend = RemseckBackend()
+        try:
+            await backend.login("12345", "01.01.1990")
+            assert await backend.renew_loan("500001") is True
+            body = unquote_plus(renew_post.calls.last.request.content.decode())
+            assert expected in body, f"{fixture}: {body}"
+        finally:
+            await backend.close()
+
+
 # --- renew_all with days_remaining_threshold ---
 
 

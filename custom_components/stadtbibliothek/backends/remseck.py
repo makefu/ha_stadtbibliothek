@@ -52,6 +52,9 @@ class RemseckBackend(LibraryBackend):
         self._renew_defaults: dict[str, str] = {}
         #: Renewal id -> the form field name that row's own control posts it as.
         self._renew_field_by_id: dict[str, str] = {}
+        #: Field name the page's own renewal form posts ids as; the fallback
+        #: for ids no row was seen for.
+        self._renew_default_field = "issue"
         #: True when the page's renewal form carries a csrf token, i.e. the
         #: install is Koha 25.11+ and td.renew[data-order] is a real gate.
         self._renew_gate_active = False
@@ -179,6 +182,16 @@ class RemseckBackend(LibraryBackend):
         # post a csrf token (Koha 25.11+); on 22.11 the attribute is DataTables
         # sort text, and gating on it marked rows renewable-looking-blocked.
         self._renew_gate_active = "csrf_token" in defaults
+        # The renewal form's own checkbox name is the dialect: 25.11 renews by
+        # issue, 22.11 by item. renew_loan falls back to it for ids it never
+        # saw a row for, so a login -> renew flow needs no prior get_loans().
+        names = {
+            inp.get("name") for inp in form.find_all("input", attrs={"type": lambda t: (t or "").lower() != "hidden"})
+        }
+        if "issue" in names:
+            self._renew_default_field = "issue"
+        elif "item" in names:
+            self._renew_default_field = "item"
         self._renew_defaults = defaults
         if "borrowernumber" in defaults:
             self._borrowernumber = defaults["borrowernumber"]
@@ -189,7 +202,7 @@ class RemseckBackend(LibraryBackend):
         # Post back the field name the row's own control uses: 25.11 renews by
         # issue=<issue_id>, 22.11 by item=<itemnumber>. op=cud-renew is
         # mandatory on 25.11 and ignored by 22.11.
-        field = self._renew_field_by_id.get(item_id, "issue")
+        field = self._renew_field_by_id.get(item_id, self._renew_default_field)
         data = {**self._renew_defaults, "op": "cud-renew", field: item_id}
         resp = await self._post(f"{self.base_url}/cgi-bin/koha/opac-renew.pl", check=False, data=data)
         if resp.status_code != 200:
